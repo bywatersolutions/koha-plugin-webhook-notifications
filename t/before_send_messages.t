@@ -517,6 +517,20 @@ subtest 'messages held too long are given up' => sub {
     $schema->storage->txn_rollback;
 };
 
+subtest 'only the messages Koha asked to send are given up' => sub {
+    $schema->storage->txn_begin;
+    my $plugin            = create_plugin();
+    my $max_days          = $Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications::MAX_RETRY_DAYS;
+    my $too_old           = "NOW() - INTERVAL " . ($max_days + 1) . " DAY";
+    my $old_held          = queue({status => 'deleted', failure_code => $RETRY_FAILURE_CODE, time_queued => $too_old});
+    my $requested_message = queue();
+
+    $plugin->before_send_messages({message_id => $requested_message->message_id});
+    is($requested_message->discard_changes->status, 'sent', 'the requested message is sent');
+    is($old_held->discard_changes->failure_code, $RETRY_FAILURE_CODE, 'an old held message outside the request is left alone');
+    $schema->storage->txn_rollback;
+};
+
 subtest 'a webhook outage or rejected credentials hold the message' => sub {
     $schema->storage->txn_begin;
     my $plugin = create_plugin();

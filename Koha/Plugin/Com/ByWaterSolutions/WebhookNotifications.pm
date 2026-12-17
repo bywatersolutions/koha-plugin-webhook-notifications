@@ -871,18 +871,22 @@ sub _send_messages {
         updated_on   => { '<' => \[ 'NOW() - INTERVAL ? HOUR', $STALE_CLAIM_HOURS ] },
     };
 
-    # Held too long to be useful any more, e.g. a hold notice for a hold that has since expired
+    my $message_filter = _build_message_filter($params);
+
+    # Held too long to be useful any more, e.g. a hold notice for a hold that has since expired.
+    # Only the messages Koha asked to send, so a send of one message does not read the whole queue.
     Koha::Notice::Messages->search(
         {
             -or         => [ $held_message_condition, $stale_claim_condition ],
             time_queued => { '<' => \[ 'NOW() - INTERVAL ? DAY', $MAX_RETRY_DAYS ] },
+            %$message_filter,
         }
     )->update( { failure_code => $EXPIRED_FAILURE_CODE }, { no_triggers => 1 } ) unless $test_mode;
 
     # Pending messages, plus ones held for the next run and ones claimed by a run that died
     my $search_params = {
         -or => [ { status => 'pending' }, $held_message_condition, $stale_claim_condition ],
-        %{ _build_message_filter($params) },
+        %$message_filter,
     };
 
     $is_cronjob && say "WEBHOOK - SEARCH PARAMETERS: " . Data::Dumper::Dumper($search_params) if $verbose;
