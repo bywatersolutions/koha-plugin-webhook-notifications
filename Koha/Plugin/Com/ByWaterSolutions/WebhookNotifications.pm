@@ -834,7 +834,7 @@ sub _send_messages {
     return unless $is_cronjob;
 
     my $test_mode = C4::Context->config('webhook_test_mode');
-    my $verbose   = C4::Context->config('webhook_verbose') || $params->{verbose};
+    my $verbose   = C4::Context->config('webhook_verbose') || $params->{verbose} || 0;
 
     my $library_name = C4::Context->preference('LibraryName');
     $library_name =~ s{[ /]}{_}g;
