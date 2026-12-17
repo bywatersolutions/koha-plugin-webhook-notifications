@@ -7,11 +7,13 @@ use base qw(Koha::Plugins::Base);
 use C4::Context;
 use C4::Log qw(logaction);
 use Koha::AuthorisedValues;
+use Koha::Caches;
 use Koha::CirculationRules;
 use Koha::Config::SysPrefs;
 use Koha::DateUtils qw(dt_from_string);
 
 use Data::Dumper;
+use Digest::SHA qw(sha256_hex);
 use File::Path qw(make_path);
 use File::Glob qw(bsd_glob);
 use File::Slurp qw(read_file write_file);
@@ -418,6 +420,7 @@ sub uninstall {
 Fetches an OAuth2 access token using client credentials flow.
 
 Credentials are retrieved from system preference first, with fallback to koha-conf.xml.
+The token is kept in Koha's cache until a minute before it expires.
 
 =cut
 
@@ -437,7 +440,12 @@ sub get_oauth_token {
     }
     die "The OAuth token endpoint must use https://\n" unless _is_https($auth_url);
 
-    my $ua = LWP::UserAgent->new(timeout => 30);
+    my $cache        = Koha::Caches->get_instance;
+    my $cache_key    = _build_oauth_token_cache_key($credentials);
+    my $cached_token = $cache->get_from_cache($cache_key);
+    return $cached_token if $cached_token;
+
+    my $ua = LWP::UserAgent->new(timeout => 10);
 
     my $response = $ua->post(
         $auth_url,
@@ -460,7 +468,22 @@ sub get_oauth_token {
         die "OAuth response did not contain access_token";
     }
 
+    # Dropped a minute early, so a run does not start with a token that is about to expire
+    my $cache_seconds = ( $token_data->{expires_in} // 0 ) - 60;
+    $cache->set_in_cache( $cache_key, $token_data->{access_token}, { expiry => $cache_seconds } ) if $cache_seconds > 0;
+
     return $token_data->{access_token};
+}
+
+=head3 _build_oauth_token_cache_key
+
+Returns the cache key of the token for C<$credentials>, so changed credentials never reuse an old token.
+
+=cut
+
+sub _build_oauth_token_cache_key {
+    my ($credentials) = @_;
+    return 'webhook_notifications_oauth_token_' . sha256_hex( join "\n", @{$credentials}{qw( auth_url client_id client_secret )} );
 }
 
 =head3 send_to_webhook
@@ -514,6 +537,10 @@ sub send_to_webhook {
         @headers,
         Content => $body,
     );
+
+    # The webhook rejected the token, so the next run requests a new one
+    Koha::Caches->get_instance->clear_from_cache( _build_oauth_token_cache_key($credentials) )
+        if any { $response->code == $_ } 401, 403;
 
     return {
         success      => $response->is_success,
@@ -802,6 +829,10 @@ sub _send_messages {
         return;
     }
 
+    # Koha's web workers send single messages as they are queued, such as password resets, and must not
+    # wait on the webhook. 'before_send_messages' holds the message for the next cron run.
+    return unless $is_cronjob;
+
     my $test_mode = C4::Context->config('webhook_test_mode');
     my $verbose   = C4::Context->config('webhook_verbose') || $params->{verbose};
 
@@ -914,9 +945,11 @@ sub _send_messages {
     my $skip_odue_if_other_if_sms_or_email = $self->retrieve_data('skip_odue_if_other_if_sms_or_email');
     my @odue_letter_codes = $skip_odue_if_other_if_sms_or_email ? _read_overdue_letter_codes() : ();
 
-    # Get OAuth token once for this batch
+    my @message_ids = Koha::Notice::Messages->search( $search_params, $other_params )->get_column('message_id');
+
+    # Get OAuth token once for this batch, and only when there is something to send
     my ( $oauth_token, $oauth_error );
-    unless ($test_mode) {
+    if ( @message_ids && !$test_mode ) {
         try {
             $oauth_token = $self->get_oauth_token();
             _log('INFO', "Successfully obtained OAuth token");
@@ -924,8 +957,6 @@ sub _send_messages {
             $oauth_error = $_;
         };
     }
-
-    my @message_ids = Koha::Notice::Messages->search( $search_params, $other_params )->get_column('message_id');
 
     # The search conditions are repeated, so a message another run claimed since the search is not taken too
     my $unclaimed_messages
