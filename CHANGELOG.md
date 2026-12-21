@@ -5,6 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [1.0.14] - 2026-12-21
 ### Changed
 - Webhook notices queued from the staff interface or OPAC are held and sent by the next cron run, so a slow webhook never delays a page.
 - The OAuth token is reused until it expires instead of being requested on every run.
